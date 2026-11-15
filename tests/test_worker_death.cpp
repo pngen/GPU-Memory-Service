@@ -94,12 +94,51 @@ int main(int argc, char** argv) {
   check(allocate(3, 1, 1u << 20, st), "allocate3 frame"); check(st == 0, "allocate3 succeeds under worker B");
   check(release(3, 1, st) && st == 0, "release under worker B succeeds");
 
+  // Regression: a completed release ends the allocation; it is no longer counted.
+  check(query(committed, current) && current == 0 && committed == 0, "released allocation is no longer committed");
+
+  // Regression: an id that names a current allocation cannot be allocated again.
+  check(allocate(4, 1, 1u << 20, st), "allocate4 frame"); check(st == 0, "allocate4 under worker B");
+  check(allocate(4, 1, 1u << 20, st), "duplicate allocate4 frame"); check(st != 0, "duplicate allocation id rejected");
+  check(query(committed, current) && current == 1 && committed == (1u << 20), "duplicate did not change the accounting");
+
+  // Regression: worker B dies and the next request is a RELEASE; that path fences too.
+  check(TerminateProcess(workerB, 0) != 0, "terminate worker B");
+  WaitForSingleObject(workerB, INFINITE);
+  check(release(4, 1, st), "release frame after worker B death"); check(st == -10, "release after worker death reports worker dead");
+  check(query(committed, current) && current == 0, "worker death on the release path fences its allocations");
+
+  // Regression: a registering worker replaces the current one; the replaced
+  // worker's allocations are stale and no longer counted.  Waiting is done by
+  // polling requests that have no side effect until the worker is registered.
+  const HANDLE workerC = spawn_real("\"" + worker_exe + "\" 127.0.0.1 " + std::to_string(port) + " C");
+  check(workerC != nullptr, "worker C spawned");
+  st = -2;
+  for (int i = 0; i < 300 && st == -2; ++i) {
+    if (!allocate(5, 1, 1u << 20, st)) break;
+    if (st == -2) Sleep(100);   // "no worker" yet
+  }
+  check(st == 0, "allocate5 under worker C");
+  const HANDLE workerD = spawn_real("\"" + worker_exe + "\" 127.0.0.1 " + std::to_string(port) + " D");
+  check(workerD != nullptr, "worker D spawned");
+  current = 1;
+  for (int i = 0; i < 300 && current != 0; ++i) {
+    if (!query(committed, current)) break;
+    if (current != 0) Sleep(100);   // D not registered yet
+  }
+  check(current == 0, "a replaced worker's allocations are fenced");
+
   send_frame(ctl, Msg::SHUTDOWN, pack_u8(0));
   Sleep(300);
 
+  // Every spawned process is gone before the test returns: a process that is
+  // still terminating would keep the fixed port and its device memory.
   if (workerB) TerminateProcess(workerB, 0);
-  TerminateProcess(coord, 0);
-  CloseHandle(coord); if (workerA) CloseHandle(workerA); if (workerB) CloseHandle(workerB);
+  if (workerC) { TerminateProcess(workerC, 0); WaitForSingleObject(workerC, INFINITE); CloseHandle(workerC); }
+  if (workerD) { TerminateProcess(workerD, 0); WaitForSingleObject(workerD, INFINITE); CloseHandle(workerD); }
+  if (coord) { TerminateProcess(coord, 0); WaitForSingleObject(coord, INFINITE); CloseHandle(coord); }
+  if (workerA) { WaitForSingleObject(workerA, INFINITE); CloseHandle(workerA); }
+  if (workerB) { WaitForSingleObject(workerB, INFINITE); CloseHandle(workerB); }
   shutdown_sock(ctl);
 
   if (failures == 0) { std::printf("worker_death test: PASS\n"); return 0; }

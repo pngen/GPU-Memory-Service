@@ -24,6 +24,25 @@ std::uint64_t sub(std::uint64_t a, std::uint64_t b) noexcept { return a >= b ? a
   }
   return 6;
 }
+
+// The domain counter an allocation's bytes belong to: pinned (held by a pin or of
+// the PINNED class), movable, or neither (NONMOVABLE and not pinned).  Every
+// allocation is in exactly one bucket, so the counters stay exact however often
+// it is pinned and unpinned.
+enum class Bucket { NONE, MOVABLE, PINNED };
+[[nodiscard]] Bucket bucket_of(const AllocationRecord& r) noexcept {
+  if (r.pin_count > 0 || r.movability == Movability::PINNED) return Bucket::PINNED;
+  if (r.movability == Movability::MOVABLE) return Bucket::MOVABLE;
+  return Bucket::NONE;
+}
+void bucket_add(MemoryDomain& d, Bucket b, std::uint64_t n) noexcept {
+  if (b == Bucket::MOVABLE) d.current_movable += n;
+  else if (b == Bucket::PINNED) d.current_pinned += n;
+}
+void bucket_sub(MemoryDomain& d, Bucket b, std::uint64_t n) noexcept {
+  if (b == Bucket::MOVABLE) d.current_movable = sub(d.current_movable, n);
+  else if (b == Bucket::PINNED) d.current_pinned = sub(d.current_pinned, n);
+}
 }  // namespace
 
 MemoryGovernor::MemoryGovernor(MemoryDomain domain, std::unique_ptr<IBackend> backend)
@@ -77,7 +96,8 @@ Result<MemoryGovernor::AllocationHandle> MemoryGovernor::request_locked(const Al
   AllocRequest ar;
   ar.bytes = req.bytes;
   ar.alignment = req.alignment;
-  ar.movability = req.requires_pin ? Movability::PINNED : req.movability;
+  // requires_pin takes a pin at commit; it never replaces the requested class.
+  ar.movability = req.movability;
   ar.mem_class = req.mem_class;
   ar.reclaimability = req.reclaimability;
   ar.alloc_id = id;
@@ -87,6 +107,12 @@ Result<MemoryGovernor::AllocationHandle> MemoryGovernor::request_locked(const Al
 
   auto r = arena_.allocate(ar);
   if (!r.ok()) return r.error();
+  if (req.requires_pin) {
+    // The initial pin is a real pin in the authoritative layout, so unpin() can
+    // drop it; otherwise the allocation could never be unpinned or released.
+    auto pinned = arena_.pin(id, gen);
+    if (pinned.ok()) r = pinned;
+  }
 
   AllocationRecord rec;
   rec.id = id;
@@ -99,10 +125,10 @@ Result<MemoryGovernor::AllocationHandle> MemoryGovernor::request_locked(const Al
   rec.region_generation = r->region_generation;
   rec.mem_class = req.mem_class;
   rec.reclaimability = req.reclaimability;
-  rec.movability = ar.movability;
-  rec.pin_count = req.requires_pin ? 1u : 0u;
+  rec.movability = r->movability;
+  rec.pin_count = r->pin_count;
   rec.residency = ResidencyState::RESIDENT;
-  rec.lifecycle = req.requires_pin ? LifecycleState::PINNED : LifecycleState::RESIDENT;
+  rec.lifecycle = rec.pin_count > 0 ? LifecycleState::PINNED : LifecycleState::RESIDENT;
   rec.owner = req.owner;
   rec.worker = req.worker;
   rec.worker_boot = req.worker_boot;
@@ -121,8 +147,7 @@ Result<MemoryGovernor::AllocationHandle> MemoryGovernor::request_locked(const Al
   records_[id] = rec;
   domain_.current_committed += r->size;
   domain_.current_resident += r->size;
-  if (rec.movability == Movability::MOVABLE) domain_.current_movable += r->size;
-  else if (rec.movability == Movability::PINNED) domain_.current_pinned += r->size;
+  bucket_add(domain_, bucket_of(rec), r->size);
 
   return AllocationHandle{id, gen, r->offset, r->size, req.alignment};
 }
@@ -144,6 +169,10 @@ Result<AllocationRecord> MemoryGovernor::release_locked(AllocationId id, Allocat
   if (it == records_.end()) {
     auto rit = retired_.find(id);
     if (rit != retired_.end()) {
+      // A recovered allocation was never released: it is not a double free.
+      if (rit->second.generation == gen && rit->second.lifecycle == LifecycleState::REVALIDATION_REQUIRED) {
+        return Failure(RejectReason::REVALIDATION_REQUIRED, "recovered allocation requires revalidation");
+      }
       if (rit->second.generation == gen) return Failure(RejectReason::DOUBLE_FREE, "double free of released allocation");
       return Failure(RejectReason::STALE_GENERATION, "stale generation on released allocation");
     }
@@ -167,8 +196,7 @@ Result<AllocationRecord> MemoryGovernor::release_locked(AllocationId id, Allocat
 
   domain_.current_committed = sub(domain_.current_committed, rel.region_size);
   domain_.current_resident = sub(domain_.current_resident, rel.region_size);
-  if (rel.movability == Movability::MOVABLE) domain_.current_movable = sub(domain_.current_movable, rel.region_size);
-  else if (rel.movability == Movability::PINNED) domain_.current_pinned = sub(domain_.current_pinned, rel.region_size);
+  bucket_sub(domain_, bucket_of(rec), rel.region_size);
   ++history_count_;
   return rel;
 }
@@ -185,12 +213,15 @@ Result<void> MemoryGovernor::pin_locked(AllocationId id, AllocationGeneration ge
   auto r = arena_.pin(id, gen);
   if (!r.ok()) return r.error();
   auto& rec = it->second;
-  rec.movability = Movability::PINNED;
+  const Bucket before = bucket_of(rec);
+  rec.movability = r->movability;
   rec.pin_count = r->pin_count;
   rec.lifecycle = LifecycleState::PINNED;
-  domain_.current_movable = sub(domain_.current_movable, rec.region_size);
-  domain_.current_pinned = sub(domain_.current_pinned, 0);
-  domain_.current_pinned += rec.region_size;
+  const Bucket after = bucket_of(rec);
+  if (before != after) {
+    bucket_sub(domain_, before, rec.region_size);
+    bucket_add(domain_, after, rec.region_size);
+  }
   return Result<void>();
 }
 
@@ -206,12 +237,14 @@ Result<void> MemoryGovernor::unpin_locked(AllocationId id, AllocationGeneration 
   auto r = arena_.unpin(id, gen);
   if (!r.ok()) return r.error();
   auto& rec = it->second;
+  const Bucket before = bucket_of(rec);
   rec.movability = r->movability;
   rec.pin_count = r->pin_count;
   rec.lifecycle = (r->pin_count == 0) ? LifecycleState::RESIDENT : LifecycleState::PINNED;
-  if (rec.pin_count == 0) {
-    domain_.current_pinned = sub(domain_.current_pinned, rec.region_size);
-    domain_.current_movable += rec.region_size;
+  const Bucket after = bucket_of(rec);
+  if (before != after) {
+    bucket_sub(domain_, before, rec.region_size);
+    bucket_add(domain_, after, rec.region_size);
   }
   return Result<void>();
 }
@@ -239,6 +272,9 @@ std::uint64_t MemoryGovernor::reclaimable_bytes_locked() const {
 }
 
 PressureState MemoryGovernor::pressure_locked() const {
+  // Without a physical arena there is no evidence: UNKNOWN stays UNKNOWN and a
+  // recovered domain stays REVALIDATION_REQUIRED until initialize() succeeds.
+  if (!initialized_) return domain_.pressure;
   PressureEvidence ev;
   ev.managed_capacity = domain_.managed_capacity;
   ev.committed = arena_.live_bytes();
@@ -391,9 +427,27 @@ Result<MemoryGovernor::AllocationHandle> MemoryGovernor::apply_relocation(
   if (it == records_.end()) return Failure(RejectReason::STALE_GENERATION, "unknown allocation");
   if (it->second.generation != gen) return Failure(RejectReason::STALE_GENERATION, "stale generation on relocate");
   if (it->second.pin_count > 0) return Failure(RejectReason::BLOCKED_BY_PINNED, "cannot relocate a pinned allocation");
+  // Only MOVABLE allocations may be relocated; the plan excludes the others and
+  // so does the mutation itself.
+  if (it->second.movability == Movability::PINNED) return Failure(RejectReason::BLOCKED_BY_PINNED, "cannot relocate a pinned-class allocation");
+  if (it->second.movability == Movability::NONMOVABLE) return Failure(RejectReason::BLOCKED_BY_NONMOVABLE, "cannot relocate a non-movable allocation");
+  // The new region must still hold every byte the allocation owns.
+  if (new_size < it->second.requested_bytes) return Failure(RejectReason::INVALID_REQUEST, "relocation target is smaller than the allocation");
   auto r = arena_.relocate(id, gen, new_offset, new_size, it->second.alignment);
   if (!r.ok()) return r.error();
   auto& rec = it->second;
+  // A relocation may change the region size; the domain counters follow it.
+  if (r->size >= rec.region_size) {
+    const std::uint64_t grown = r->size - rec.region_size;
+    domain_.current_committed += grown;
+    domain_.current_resident += grown;
+    bucket_add(domain_, bucket_of(rec), grown);
+  } else {
+    const std::uint64_t shrunk = rec.region_size - r->size;
+    domain_.current_committed = sub(domain_.current_committed, shrunk);
+    domain_.current_resident = sub(domain_.current_resident, shrunk);
+    bucket_sub(domain_, bucket_of(rec), shrunk);
+  }
   rec.offset = r->offset;
   rec.region_size = r->size;
   rec.region_generation = r->region_generation;
@@ -441,20 +495,31 @@ Result<void> MemoryGovernor::restore(const persist::PersistSnapshot& s) {
   std::lock_guard<std::mutex> lk(mutex_);
   // Conservative recovery: old process-owned physical allocations are NOT
   // silently current.  Mark every surviving record STALE / REVALIDATION_REQUIRED.
+  // The arena this governor holds belongs to the state being replaced.  Give
+  // it back now: initialize() allocates a fresh one, and an arena that is no
+  // longer marked initialized would never be freed.
+  if (backend_ && arena_base_) backend_->free_arena(arena_base_);
+  arena_base_ = nullptr;
   domain_ = s.domain;
   records_.clear();
   retired_.clear();
   next_alloc_id_ = s.next_alloc_id;
   history_count_ = s.history_count;
+  std::uint64_t highest_id = 0;
   for (const auto& rec : s.records) {
     AllocationRecord r = rec;
     r.lifecycle = LifecycleState::REVALIDATION_REQUIRED;
     r.residency = ResidencyState::REVALIDATION_REQUIRED;
     retired_[r.id] = r;
+    highest_id = std::max(highest_id, r.id.value());
   }
   for (const auto& rec : s.retired) {
     retired_[rec.id] = rec;
+    highest_id = std::max(highest_id, rec.id.value());
   }
+  // An allocation id is never issued twice: a handle from before the restart
+  // must not match an allocation made after it.
+  if (next_alloc_id_ <= highest_id) next_alloc_id_ = highest_id + 1;
   // Rebuild arena empty (fresh process owns no old physical allocations).
   arena_ = RegionAllocator(domain_.managed_capacity);
   domain_.current_committed = 0;

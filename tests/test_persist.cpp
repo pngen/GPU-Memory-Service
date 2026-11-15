@@ -81,6 +81,14 @@ int main() {
     // physical bytes > governed capacity
     PersistSnapshot se3 = snap; se3.domain.managed_capacity = 1024; se3.records[0].region_size = 4096;
     check(!decode(encode(se3)).ok(), "capacity exceed rejects");
+
+    // Regression: invalid enums in the domain are rejected like invalid record enums.
+    PersistSnapshot sd = snap; sd.domain.provenance = static_cast<Provenance>(200);
+    check(!decode(encode(sd)).ok(), "invalid domain provenance rejects");
+    PersistSnapshot sp = snap; sp.domain.pressure = static_cast<PressureState>(200);
+    check(!decode(encode(sp)).ok(), "invalid domain pressure rejects");
+    PersistSnapshot sh = snap; sh.domain.health = static_cast<DeviceHealth>(200);
+    check(!decode(encode(sh)).ok(), "invalid domain health rejects");
   }
 
   // Conservative recovery: fresh governor loads but does not restore bytes as current.

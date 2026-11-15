@@ -25,6 +25,14 @@ int main(int argc, char** argv) {
   std::uint64_t worker_boot = 0;
   std::map<std::uint64_t, AllocState> g_alloc;
 
+  // A worker that died, disconnected or was replaced no longer backs its
+  // allocations: none of them is current any more, on every path that loses it.
+  auto fence_worker = [&]() {
+    for (auto& kv : g_alloc) if (kv.second.boot == worker_boot) kv.second.current = false;
+    if (worker != INVALID_SOCKET) shutdown_sock(worker);
+    worker = INVALID_SOCKET; worker_boot = 0;
+  };
+
   for (;;) {
     WSAPOLLFD fds[2];
     int n = 0;
@@ -48,7 +56,7 @@ int main(int argc, char** argv) {
           if (!take_u64(reg.payload, rp, boot)) { shutdown_sock(c); continue; }
           if (!take_u64(reg.payload, rp, pidv)) { shutdown_sock(c); continue; }
           Frame cap; if (!recv_frame(c, cap)) { shutdown_sock(c); continue; }
-          if (worker != INVALID_SOCKET) shutdown_sock(worker);
+          if (worker != INVALID_SOCKET) fence_worker();   // the replaced worker's allocations are stale
           worker = c; worker_boot = boot;
           std::printf("WORKER_REGISTERED name=%s boot=%llu pid=%llu\n", name.c_str(), (unsigned long long)boot, (unsigned long long)pidv);
           std::fflush(stdout);
@@ -69,11 +77,18 @@ int main(int argc, char** argv) {
         if (worker == INVALID_SOCKET || !worker_boot) {
           std::vector<std::uint8_t> out; append_u64(out, idv); append_u64(out, genv); append_u32(out, 0xFFFFFFFEu); append_str(out, "no worker"); send_frame(ctrl, Msg::ALLOCATE_RESULT, out); continue;
         }
+        {
+          // An id that names a current allocation is never allocated again: the
+          // second allocation would replace the first one's state and leak its memory.
+          const auto dup = g_alloc.find(idv);
+          if (dup != g_alloc.end() && dup->second.current) {
+            std::vector<std::uint8_t> out; append_u64(out, idv); append_u64(out, genv); append_u32(out, 0xFFFFFFFDu); append_str(out, "duplicate allocation id"); send_frame(ctrl, Msg::ALLOCATE_RESULT, out); continue;
+          }
+        }
         { std::vector<std::uint8_t> ar; append_u64(ar, idv); append_u64(ar, genv); append_u64(ar, bytes); send_frame(worker, Msg::ALLOCATE, ar); }
         Frame res; if (!recv_frame(worker, res) || res.type != Msg::ALLOCATE_RESULT) {
           std::printf("WORKER_DEAD\n"); std::fflush(stdout);
-          for (auto& kv : g_alloc) if (kv.second.boot == worker_boot) kv.second.current = false;
-          shutdown_sock(worker); worker = INVALID_SOCKET; worker_boot = 0;
+          fence_worker();
           { std::vector<std::uint8_t> out; append_u64(out, idv); append_u64(out, genv); append_u32(out, 0xFFFFFFF6u); append_str(out, "worker dead"); send_frame(ctrl, Msg::ALLOCATE_RESULT, out); }
           continue;
         }
@@ -89,8 +104,14 @@ int main(int argc, char** argv) {
         if (it == g_alloc.end() || it->second.gen != genv || it->second.boot != worker_boot) { status = -1; e = "stale or unknown"; }
         else {
           std::vector<std::uint8_t> rr; append_u64(rr,idv); append_u64(rr,genv); append_u64(rr,bootv); send_frame(worker, Msg::RELEASE, rr);
-          Frame res; if (!recv_frame(worker, res) || res.type != Msg::RELEASE_RESULT) { status = -10; e = "worker dead"; }
+          Frame res; if (!recv_frame(worker, res) || res.type != Msg::RELEASE_RESULT) {
+            // The worker died during the release: fence it exactly as on the allocate path.
+            std::printf("WORKER_DEAD\n"); std::fflush(stdout);
+            status = -10; e = "worker dead"; fence_worker();
+          }
           else { std::size_t rrp=0; std::uint64_t x=0,y=0; std::uint32_t st=0; std::string ee; take_u64(res.payload,rrp,x); take_u64(res.payload,rrp,y); take_u32(res.payload,rrp,st); take_str(res.payload,rrp,ee); status=static_cast<int>(st); e=ee; }
+          // A completed release ends the allocation: it is no longer committed.
+          if (status == 0) g_alloc.erase(it);
         }
         std::vector<std::uint8_t> out; append_u64(out,idv); append_u64(out,genv); append_u32(out,static_cast<std::uint32_t>(status)); append_str(out,e); send_frame(ctrl, Msg::RELEASE_RESULT, out);
       } else if (f.type == Msg::QUERY) {

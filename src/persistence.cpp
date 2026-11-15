@@ -226,6 +226,13 @@ Result<PersistSnapshot> decode(const std::vector<std::uint8_t>& b) {
   if (r.remaining() != 0) return Failure(RejectReason::INTERNAL_ERROR, "trailing garbage");
   if (stored != crc32(b.data(), b.size() - 4)) return Failure(RejectReason::INTERNAL_ERROR, "checksum mismatch");
 
+  // Domain enums are validated like record enums.
+  if (!enum_ok(s.domain.pressure, static_cast<std::uint8_t>(PressureState::REVALIDATION_REQUIRED)) ||
+      !enum_ok(s.domain.health, static_cast<std::uint8_t>(DeviceHealth::LOST)) ||
+      !enum_ok(s.domain.provenance, static_cast<std::uint8_t>(Provenance::RECONSTRUCTED))) {
+    return Failure(RejectReason::INTERNAL_ERROR, "invalid domain enum");
+  }
+
   const std::uint64_t managed = s.domain.managed_capacity;
   std::set<AllocationId> seen;
   std::uint64_t sum_live = 0;

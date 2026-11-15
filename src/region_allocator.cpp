@@ -84,6 +84,7 @@ Result<RegionInfo> RegionAllocator::allocate(const AllocRequest& req) {
     live_bytes_ += aligned;
     live_count_ += 1;
     alloc_offset_[req.alloc_id] = alloc_off;
+    base_movability_[req.alloc_id] = req.movability;
     summary_dirty_ = true;
     return live;
   }
@@ -134,6 +135,7 @@ Result<RegionInfo> RegionAllocator::free(AllocationId id, AllocationGeneration g
   const RegionInfo freed = rit->second;
   regions_.erase(rit);
   alloc_offset_.erase(it);
+  base_movability_.erase(id);
   live_bytes_ -= size;
   live_count_ -= 1;
   return canonicalize_free(off, size);
@@ -214,7 +216,9 @@ Result<RegionInfo> RegionAllocator::pin(AllocationId id, AllocationGeneration ge
   auto& r = regions_.at(it->second);
   if (!r.live) return Failure(RejectReason::STALE_GENERATION, "allocation not live");
   if (r.alloc_generation != gen) return Failure(RejectReason::STALE_GENERATION, "stale generation on pin");
-  r.movability = Movability::PINNED; ++r.pin_count;
+  // A pin never lowers movability: NONMOVABLE stays NONMOVABLE.
+  if (r.movability == Movability::MOVABLE) r.movability = Movability::PINNED;
+  ++r.pin_count;
   return r;
 }
 
@@ -226,7 +230,12 @@ Result<RegionInfo> RegionAllocator::unpin(AllocationId id, AllocationGeneration 
   if (r.alloc_generation != gen) return Failure(RejectReason::STALE_GENERATION, "stale generation on unpin");
   if (r.pin_count == 0) return Failure(RejectReason::INVALID_REQUEST, "unpin of non-pinned allocation");
   --r.pin_count;
-  if (r.pin_count == 0) r.movability = Movability::MOVABLE;
+  if (r.pin_count == 0) {
+    // The last unpin restores the class the allocation was created with; it
+    // never turns a PINNED-class or NONMOVABLE allocation into a MOVABLE one.
+    const auto b = base_movability_.find(id);
+    r.movability = b != base_movability_.end() ? b->second : Movability::MOVABLE;
+  }
   return r;
 }
 
@@ -251,7 +260,11 @@ std::uint64_t RegionAllocator::movable_bytes() const {
   return s;
 }
 std::uint64_t RegionAllocator::pinned_bytes() const {
-  std::uint64_t s = 0; for (const auto& kv : regions_) if (kv.second.live && kv.second.movability == Movability::PINNED) s += kv.second.size;
+  // Pinned bytes are held by a pin (whatever the class) or are of the PINNED class.
+  std::uint64_t s = 0;
+  for (const auto& kv : regions_) {
+    if (kv.second.live && (kv.second.pin_count > 0 || kv.second.movability == Movability::PINNED)) s += kv.second.size;
+  }
   return s;
 }
 

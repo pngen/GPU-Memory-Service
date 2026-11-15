@@ -116,6 +116,10 @@ class RegionAllocator {
   AllocationStrategy strategy_{AllocationStrategy::BEST_FIT};
   std::map<std::uint64_t, RegionInfo> regions_;
   std::map<AllocationId, std::uint64_t> alloc_offset_;
+  // Movability each live allocation was created with.  A pin raises a MOVABLE
+  // allocation to PINNED; the last unpin restores this class, so pinning can
+  // never leave an allocation more movable than it was requested.
+  std::map<AllocationId, Movability> base_movability_;
   std::set<FreeSlot> free_slots_;
   mutable bool summary_dirty_{true};
   mutable std::size_t free_count_{0};
