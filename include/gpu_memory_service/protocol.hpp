@@ -17,17 +17,17 @@ constexpr std::uint32_t kVersion = 1;
 constexpr std::uint32_t kMaxFrame = 1u << 20;    // bounded payload
 
 enum class Msg : std::uint8_t {
-  HELLO = 1,            // {role}
+  HELLO = 1,            // {role}: 1 controller, 2 worker
   REGISTER = 2,         // {name, worker_boot, pid}
   PUBLISH_CAPACITY = 3, // {free_bytes, total_bytes, device_name}
-  ALLOCATE = 4,         // {alloc_id, alloc_gen, bytes, worker_boot}
+  ALLOCATE = 4,         // {alloc_id, alloc_gen, bytes, worker_boot}; a controller may leave the boot out
   ALLOCATE_RESULT = 5,  // {alloc_id, alloc_gen, status, err}
-  RELEASE = 6,          // {alloc_id, alloc_gen, worker_boot}
+  RELEASE = 6,          // {alloc_id, alloc_gen, worker_boot}; 0 from a controller: whatever boot it has
   RELEASE_RESULT = 7,   // {alloc_id, alloc_gen, status, err}
-  FENCE_WORKER = 8,     // {worker_boot}
+  FENCE_WORKER = 8,     // {worker_boot}, answered with {worker_boot, status}
   QUERY = 9,            // {}
   QUERY_RESULT = 10,    // {committed, live, pressure}
-  SHUTDOWN = 11         // {}
+  SHUTDOWN = 11         // {}, answered with {}
 };
 
 struct Frame {

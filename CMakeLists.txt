@@ -38,6 +38,9 @@ target_include_directories(GPUMemoryService PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:include>")
 target_compile_definitions(GPUMemoryService PUBLIC GMS_VERSION_STR="1.0.0")
+# The governor locks a mutex.
+find_package(Threads REQUIRED)
+target_link_libraries(GPUMemoryService PUBLIC Threads::Threads)
 if(MSVC)
   target_compile_options(GPUMemoryService PRIVATE /W4 /WX)
 else()
@@ -96,21 +99,24 @@ install(FILES
   "${CMAKE_CURRENT_BINARY_DIR}/GPUMemoryServiceConfigVersion.cmake"
   DESTINATION lib/cmake/GPUMemoryService)
 
-if(GMS_BUILD_TESTS)
-  enable_testing()
-  add_subdirectory(tests)
-endif()
 # ---- Tooling, examples, benchmarks ----
 # ---- Reference multi-process deployment ----
-add_executable(coordinator coordinator/coordinator.cpp)
-target_link_libraries(coordinator PRIVATE GPUMemoryService gms_warnings ws2_32)
-target_include_directories(coordinator PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-if(GMS_HAS_CUDA)
+# Its transport is Winsock.
+if(WIN32)
+  add_executable(coordinator coordinator/coordinator.cpp)
+  target_link_libraries(coordinator PRIVATE GPUMemoryService gms_warnings Threads::Threads ws2_32)
+  target_include_directories(coordinator PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+if(GMS_HAS_CUDA AND WIN32)
   add_executable(worker worker/worker.cpp)
   target_link_libraries(worker PRIVATE GPUMemoryService gms_warnings CUDA::cudart ws2_32)
   target_include_directories(worker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
+if(GMS_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
 if(GMS_BUILD_TOOLS)
   add_subdirectory(tools)
 endif()

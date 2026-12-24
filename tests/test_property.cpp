@@ -42,7 +42,7 @@ int main(int argc, char** argv) {
       AllocRequest req;
       req.bytes = bytes; req.alignment = align; req.alloc_id = AllocationId(id);
       req.alloc_generation = AllocationGeneration(1);
-      req.movability = (rng.below(10) < 2) ? Movability::MOVABLE : Movability::MOVABLE;
+      req.movability = (rng.below(10) < 2) ? Movability::NONMOVABLE : Movability::MOVABLE;
       auto r = ra.allocate(req);
       if (r.ok()) {
         for (std::uint64_t i = 0; i < r->size; ++i) {

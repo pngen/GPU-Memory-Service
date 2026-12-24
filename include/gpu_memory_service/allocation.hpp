@@ -17,7 +17,8 @@ namespace gpu_memory_service {
 // ---------------------------------------------------------------------------
 struct AllocationRequest {
   std::uint64_t bytes{0};
-  std::uint64_t min_bytes{0};              // elastic lower bound (0 = not elastic)
+  std::uint64_t min_bytes{0};              // elastic lower bound (0 = not elastic): when `bytes` do
+                                           // not fit, the largest size that does is granted
   std::uint64_t alignment{1};
   bool contiguous{true};
   MemoryClass mem_class{MemoryClass::UNKNOWN};
@@ -84,6 +85,10 @@ struct AllocationRecord {
 // Request validation.  Returns ok() or a typed RejectReason.  Validation is
 // pragmatic about boundaries but strict about correctness.
 // ---------------------------------------------------------------------------
+// Names and references longer than this are refused, so that every record that
+// is accepted can also be stored and loaded again.
+inline constexpr std::size_t kMaxTextBytes = 1u << 20;
+
 [[nodiscard]] Failure validate_request(const AllocationRequest& req,
                                        std::uint64_t governed_capacity) noexcept;
 

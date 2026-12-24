@@ -42,13 +42,27 @@ Result<RegionInfo> RegionAllocator::allocate(const AllocRequest& req) {
     return Failure(req.alignment == 0 ? RejectReason::IMPOSSIBLE_ALIGNMENT
                                       : RejectReason::NON_POWER_OF_TWO_ALIGNMENT, "invalid alignment");
   }
+  // A second region for a live id would leave the first one without an owner.
+  if (!req.alloc_id.is_valid() || !req.alloc_generation.is_set()) return Failure(RejectReason::INVALID_REQUEST, "allocation without id or generation");
+  if (alloc_offset_.count(req.alloc_id) != 0) return Failure(RejectReason::INVALID_REQUEST, "allocation id is live");
   if (req.bytes > capacity_) return Failure(RejectReason::INSUFFICIENT_TOTAL_CAPACITY, "request exceeds capacity");
   std::uint64_t aligned = align_up(req.bytes, req.alignment);
   if (aligned == 0 || aligned < req.bytes) return Failure(RejectReason::SIZE_OVERFLOW, "aligned size overflow");
   if (aligned > capacity_) return Failure(RejectReason::INSUFFICIENT_TOTAL_CAPACITY, "aligned request exceeds capacity");
 
-  // Best-fit by size via the size-indexed free-slot set (O(log n)).
-  for (auto it = free_slots_.lower_bound(FreeSlot{aligned, 0}); it != free_slots_.end(); ++it) {
+  // Best-fit by size via the size-indexed free-slot set (O(log n)); first-fit
+  // takes the fitting slot with the lowest offset.
+  auto first = free_slots_.lower_bound(FreeSlot{aligned, 0});
+  if (strategy_ == AllocationStrategy::FIRST_FIT) {
+    auto lowest = free_slots_.end();
+    for (auto s = first; s != free_slots_.end(); ++s) {
+      const std::uint64_t pad = align_up(s->offset, req.alignment) - s->offset;
+      if (pad > s->size || aligned > s->size - pad) continue;
+      if (lowest == free_slots_.end() || s->offset < lowest->offset) lowest = s;
+    }
+    first = lowest;
+  }
+  for (auto it = first; it != free_slots_.end(); ++it) {
     const std::uint64_t foff = it->offset;
     const std::uint64_t fsize = it->size;
     const std::uint64_t front = align_up(foff, req.alignment) - foff;
@@ -132,7 +146,6 @@ Result<RegionInfo> RegionAllocator::free(AllocationId id, AllocationGeneration g
   if (rit == regions_.end() || !rit->second.live) return Failure(RejectReason::STALE_GENERATION, "allocation region is not live");
   if (rit->second.alloc_generation != gen) return Failure(RejectReason::STALE_GENERATION, "stale allocation generation on free");
   const std::uint64_t size = rit->second.size;
-  const RegionInfo freed = rit->second;
   regions_.erase(rit);
   alloc_offset_.erase(it);
   base_movability_.erase(id);
@@ -150,6 +163,7 @@ Result<RegionInfo> RegionAllocator::relocate(AllocationId id, AllocationGenerati
   const auto rit = regions_.find(old_off);
   if (rit == regions_.end() || !rit->second.live) return Failure(RejectReason::STALE_GENERATION, "allocation region is not live");
   if (rit->second.alloc_generation != gen) return Failure(RejectReason::STALE_GENERATION, "stale generation on relocate");
+  if (!gen.next().is_set() || !rit->second.region_generation.next().is_set()) return Failure(RejectReason::ILLEGAL_TRANSITION, "generation exhausted");
   if (new_alignment == 0 || !is_pow2(new_alignment)) return Failure(RejectReason::IMPOSSIBLE_ALIGNMENT, "invalid relocation alignment");
   if (new_size == 0 || new_offset % new_alignment != 0) return Failure(RejectReason::INVALID_REQUEST, "invalid relocation target");
   if (new_offset > capacity_ || new_size > capacity_ - new_offset) return Failure(RejectReason::SIZE_OVERFLOW, "relocation target out of bounds");

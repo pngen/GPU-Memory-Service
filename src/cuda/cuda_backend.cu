@@ -2,19 +2,33 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
+
 namespace gpu_memory_service {
 
 bool CudaBackend::allocate_arena(std::uint64_t bytes, std::uint64_t alignment, void** base, std::string* err) {
-  (void)alignment;  // cudaMalloc guarantees 256-byte alignment; s_m_80+ aligns to 256.
   if (bytes == 0) { if (err) *err = "zero-byte arena"; return false; }
   void* p = nullptr;
   cudaError_t e = cudaMalloc(&p, static_cast<std::size_t>(bytes));
+  if (e == cudaSuccess && reinterpret_cast<std::uintptr_t>(p) % alignment != 0) {
+    // cudaMalloc guarantees 256 bytes only: take room to align within.
+    cudaFree(p);
+    p = nullptr;
+    e = cudaMalloc(&p, static_cast<std::size_t>(bytes + alignment));
+    if (e == cudaSuccess) {
+      void* aligned = static_cast<char*>(p) + (alignment - reinterpret_cast<std::uintptr_t>(p) % alignment) % alignment;
+      padded_[aligned] = p;
+      p = aligned;
+    }
+  }
   if (e != cudaSuccess) { if (err) *err = cudaGetErrorString(e); return false; }
   *base = p;
   return true;
 }
 
 void CudaBackend::free_arena(void* base) noexcept {
+  const auto it = padded_.find(base);
+  if (it != padded_.end()) { base = it->second; padded_.erase(it); }
   if (base) cudaFree(base);
 }
 

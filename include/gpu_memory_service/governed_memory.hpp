@@ -94,8 +94,9 @@ class MemoryGovernor {
   [[nodiscard]] Result<AllocationHandle> request(const AllocationRequest& req);
 
   // Release an allocation.  The generation must be current; a stale or double
-  // free is rejected; a pinned allocation is rejected.  Optionally carries a
-  // worker boot authority that must match the allocator authority.
+  // free is rejected; a pinned allocation is rejected.  release_for_worker()
+  // carries the worker and source boot authority, which must be that of the
+  // allocation; an unset boot is no authority over an allocation that has one.
   [[nodiscard]] Result<AllocationRecord> release(AllocationId id, AllocationGeneration gen);
   [[nodiscard]] Result<AllocationRecord> release_for_worker(AllocationId id,
                                                              AllocationGeneration gen,
@@ -126,10 +127,11 @@ class MemoryGovernor {
   // How many bytes the relocation physically moves (== allocation region size).
   [[nodiscard]] std::uint64_t region_size(AllocationId id) const;
 
-  [[nodiscard]] const MemoryDomain& domain() const noexcept { return domain_; }
-  [[nodiscard]] bool initialized() const noexcept { return initialized_; }
-  [[nodiscard]] void* arena_base() const noexcept { return arena_base_; }
-  [[nodiscard]] std::size_t record_count() const noexcept { return records_.size(); }
+  // Copies taken under the governor's lock: other threads may change the state.
+  [[nodiscard]] MemoryDomain domain() const;
+  [[nodiscard]] bool initialized() const;
+  [[nodiscard]] void* arena_base() const;
+  [[nodiscard]] std::size_t record_count() const;
 
   // Human-readable structured explanation.
   [[nodiscard]] std::string explain() const;
@@ -137,7 +139,11 @@ class MemoryGovernor {
   // Persistence hooks.  save() serializes a durable snapshot (never raw CUDA
   // pointers).  restore() conservatively re-derives governing state after a
   // coordinator/process restart: recovered process-owned dynamic allocations
-  // become STALE / REVALIDATION_REQUIRED rather than silently current.
+  // become STALE / REVALIDATION_REQUIRED rather than silently current.  Only a
+  // snapshot of the same domain and device is accepted.  Capacity and policy stay
+  // those of this governor, the domain generation advances, and allocation ids
+  // continue beyond any the lost process can have issued since its last save, so
+  // save again once the domain is recovered.
   [[nodiscard]] Result<void> save(const std::string& path) const;
   [[nodiscard]] persist::PersistSnapshot snapshot() const;
   [[nodiscard]] Result<void> restore(const persist::PersistSnapshot& s);
@@ -146,22 +152,25 @@ class MemoryGovernor {
  private:
   AllocationId next_id_locked();
   std::uint64_t reclaimable_bytes_locked() const;
+  MemoryDomain domain_locked() const;
+  persist::PersistSnapshot snapshot_locked() const;
+  void trim_retired_locked();
   [[nodiscard]] Result<AllocationHandle> request_locked(const AllocationRequest& req);
   [[nodiscard]] Result<AllocationRecord> release_locked(AllocationId id,
                                                         AllocationGeneration gen,
-                                                        WorkerBootId worker_boot,
-                                                        SourceBootId source_boot);
+                                                        const AllocationRecord* authority);
   [[nodiscard]] Result<void> pin_locked(AllocationId id, AllocationGeneration gen);
   [[nodiscard]] Result<void> unpin_locked(AllocationId id, AllocationGeneration gen);
   [[nodiscard]] PressureState pressure_locked() const;
   [[nodiscard]] MemorySummary summary_locked() const;
 
   mutable std::mutex mutex_;
+  mutable std::mutex save_mutex_;  // an older snapshot never replaces a newer file
   mutable MemoryDomain domain_;
   std::unique_ptr<IBackend> backend_;
   RegionAllocator arena_;
   std::map<AllocationId, AllocationRecord> records_;
-  std::map<AllocationId, AllocationRecord> retired_;
+  std::map<AllocationId, AllocationRecord> retired_;  // bounded history, oldest ids go first
   void* arena_base_{nullptr};
   bool initialized_{false};
   std::uint64_t next_alloc_id_{1};

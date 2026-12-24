@@ -11,13 +11,20 @@ namespace {
 
 Failure validate_request(const AllocationRequest& req, std::uint64_t governed_capacity) noexcept {
   if (req.bytes == 0) return Failure(RejectReason::ZERO_BYTES, "zero-byte request");
-  if (req.bytes > governed_capacity) {
+  if ((req.min_bytes != 0 ? req.min_bytes : req.bytes) > governed_capacity) {
     return Failure(RejectReason::REQUEST_EXCEEDS_CAPACITY, "request exceeds governed capacity");
   }
   if (req.alignment == 0 || !is_pow2(req.alignment)) {
     return Failure(req.alignment == 0 ? RejectReason::IMPOSSIBLE_ALIGNMENT
                                       : RejectReason::NON_POWER_OF_TWO_ALIGNMENT,
                    "invalid alignment");
+  }
+  if (req.mem_class > MemoryClass::INTERNAL || req.reclaimability > Reclaimability::BEST_EFFORT ||
+      req.movability > Movability::NONMOVABLE || req.provenance > Provenance::RECONSTRUCTED) {
+    return Failure(RejectReason::INVALID_REQUEST, "unknown memory class, reclaimability, movability or provenance");
+  }
+  if (req.owner.size() > kMaxTextBytes || req.backing_ref.size() > kMaxTextBytes) {
+    return Failure(RejectReason::INVALID_REQUEST, "owner or backing reference is too long");
   }
   if (req.min_bytes > req.bytes) {
     return Failure(RejectReason::MALFORMED_LIFETIME, "min_bytes exceeds requested bytes");

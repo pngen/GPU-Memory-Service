@@ -42,7 +42,11 @@ struct PersistSnapshot {
 // invalid region interval, NaN/Inf policy, and trailing garbage.
 [[nodiscard]] Result<PersistSnapshot> decode(const std::vector<std::uint8_t>& bytes);
 
-// File helpers (deterministic binary I/O).
+// The structural checks of decode(), for a snapshot that is already in memory.
+[[nodiscard]] Failure validate(const PersistSnapshot& s);
+
+// File helpers (deterministic binary I/O).  write_file() replaces the file as a
+// whole or leaves it as it is, and refuses a snapshot that would not load again.
 [[nodiscard]] Result<void> write_file(const std::string& path, const PersistSnapshot& s);
 [[nodiscard]] Result<PersistSnapshot> read_file(const std::string& path);
 

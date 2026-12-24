@@ -6,6 +6,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <string>
@@ -23,7 +26,8 @@ inline bool init() {
 inline SOCKET listen_loopback(int port, int* bound_port, std::string* err) {
   SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) { if (err) *err = "socket"; return INVALID_SOCKET; }
-  BOOL reuse = TRUE; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+  // One port serves one coordinator.
+  BOOL exclusive = TRUE; setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
   BOOL nodelay = TRUE; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
   sockaddr_in a{};
   a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(static_cast<u_short>(port));
@@ -70,7 +74,7 @@ inline bool recv_exact(SOCKET s, void* data, std::size_t n) {
 
 inline bool send_frame(SOCKET s, mp::Msg type, const std::vector<std::uint8_t>& payload) {
   const auto b = mp::encode(type, payload);
-  return send_exact(s, b.data(), b.size());
+  return !b.empty() && send_exact(s, b.data(), b.size());
 }
 
 // Read one frame, assembling and verifying it.  Returns false on disconnect or
@@ -79,12 +83,16 @@ inline bool recv_frame(SOCKET s, mp::Frame& out) {
   std::uint8_t hdr[13];
   if (!recv_exact(s, hdr, 13)) return false;
   std::size_t hp = 0; std::vector<std::uint8_t> hb(hdr, hdr + 13);
-  std::uint32_t magic = 0; if (!mp::take_u32(hb, hp, magic)) return false;
+  std::uint32_t magic = 0;
+  if (!mp::take_u32(hb, hp, magic)) return false;
   if (magic != mp::kMagic) return false;
-  std::uint32_t ver = 0; if (!mp::take_u32(hb, hp, ver)) return false;
+  std::uint32_t ver = 0;
+  if (!mp::take_u32(hb, hp, ver)) return false;
   if (ver != mp::kVersion) return false;
-  std::uint8_t t = 0; if (!mp::take_u8(hb, hp, t)) return false;
-  std::uint32_t len = 0; if (!mp::take_u32(hb, hp, len)) return false;
+  std::uint8_t t = 0;
+  if (!mp::take_u8(hb, hp, t)) return false;
+  std::uint32_t len = 0;
+  if (!mp::take_u32(hb, hp, len)) return false;
   if (len > mp::kMaxFrame) return false;
   std::vector<std::uint8_t> buf = hb;
   buf.resize(13 + len);
@@ -94,6 +102,12 @@ inline bool recv_frame(SOCKET s, mp::Frame& out) {
   buf.insert(buf.end(), crcb, crcb + 4);
   std::size_t consumed = 0;
   return mp::decode(buf, consumed, out);
+}
+
+// Makes a thread that waits on the socket return; the socket stays open.
+inline void interrupt(SOCKET s) {
+  shutdown(s, SD_BOTH);
+  CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
 }
 
 inline void shutdown_sock(SOCKET s) {

@@ -1,6 +1,7 @@
 #include "gpu_memory_service/governed_memory.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <sstream>
 
 #include "gpu_memory_service/util.hpp"
@@ -11,6 +12,14 @@ namespace {
 std::uint64_t sub(std::uint64_t a, std::uint64_t b) noexcept { return a >= b ? a - b : 0; }
 [[nodiscard]] bool reclaimability_requires_backing(Reclaimability r) noexcept {
   return r == Reclaimability::RECLAIM_IF_RELOADABLE || r == Reclaimability::RECLAIM_IF_CHECKPOINTED;
+}
+// The rules for reclaiming, for the byte count and for the candidates alike.
+[[nodiscard]] bool can_be_reclaimed(const AllocationRecord& r) noexcept {
+  if (r.pin_count > 0 || r.movability != Movability::MOVABLE || r.residency == ResidencyState::ACTIVE) return false;
+  if (r.reclaimability == Reclaimability::NEVER_RECLAIM || r.reclaimability == Reclaimability::UNKNOWN) return false;
+  if (reclaimability_requires_backing(r.reclaimability) && r.backing_ref.empty()) return false;
+  // Nothing reports that the execution the memory belongs to has completed.
+  return r.reclaimability != Reclaimability::RECLAIM_AFTER_COMPLETION || !r.execution.is_valid();
 }
 [[nodiscard]] int reclaimability_priority(Reclaimability r) noexcept {
   switch (r) {
@@ -35,6 +44,13 @@ enum class Bucket { NONE, MOVABLE, PINNED };
   if (r.movability == Movability::MOVABLE) return Bucket::MOVABLE;
   return Bucket::NONE;
 }
+// The physical alignment every arena base has.
+constexpr std::uint64_t kArenaAlignment = 1u << 16;
+// Released and recovered allocations that are remembered.
+constexpr std::size_t kMaxRetired = 1u << 16;
+// Ids a process can have issued after its last save.
+constexpr std::uint64_t kLostIds = std::uint64_t{1} << 32;
+
 void bucket_add(MemoryDomain& d, Bucket b, std::uint64_t n) noexcept {
   if (b == Bucket::MOVABLE) d.current_movable += n;
   else if (b == Bucket::PINNED) d.current_pinned += n;
@@ -62,10 +78,15 @@ Result<void> MemoryGovernor::initialize() {
   if (initialized_) return Result<void>();
   if (!backend_) return Failure(RejectReason::INTERNAL_ERROR, "no backend");
   if (domain_.managed_capacity == 0) return Failure(RejectReason::INVALID_REQUEST, "managed capacity is zero");
+  if (!domain_.watermarks.valid()) return Failure(RejectReason::INVALID_REQUEST, "invalid watermarks");
+  if (domain_.total_capacity != 0 && (domain_.reserved_headroom > domain_.total_capacity ||
+                                      domain_.managed_capacity > domain_.total_capacity - domain_.reserved_headroom)) {
+    return Failure(RejectReason::REQUEST_EXCEEDS_CAPACITY, "managed capacity exceeds the device");
+  }
   std::string err;
   void* base = nullptr;
-  if (!backend_->allocate_arena(domain_.managed_capacity, 256, &base, &err)) {
-    return Failure(RejectReason::PHYSICAL_OOM, err);
+  if (!backend_->allocate_arena(domain_.managed_capacity, kArenaAlignment, &base, &err)) {
+    return Failure(RejectReason::PHYSICAL_OOM, err.empty() ? "arena allocation failed" : err);
   }
   arena_base_ = base;
   initialized_ = true;
@@ -85,8 +106,11 @@ Result<MemoryGovernor::AllocationHandle> MemoryGovernor::request_locked(const Al
   if (!vf.ok()) return vf;
   if (!initialized_) return Failure(RejectReason::INTERNAL_ERROR, "governor not initialized");
 
+  if (req.alignment > kArenaAlignment && reinterpret_cast<std::uintptr_t>(arena_base_) % req.alignment != 0) {
+    return Failure(RejectReason::IMPOSSIBLE_ALIGNMENT, "the arena is not aligned that far");
+  }
   const std::uint64_t region_size = detail::align_up(req.bytes, req.alignment);
-  if (region_size == 0 || region_size < req.bytes) {
+  if (req.min_bytes == 0 && (region_size == 0 || region_size < req.bytes)) {
     return Failure(RejectReason::SIZE_OVERFLOW, "aligned allocation size overflow");
   }
 
@@ -106,6 +130,19 @@ Result<MemoryGovernor::AllocationHandle> MemoryGovernor::request_locked(const Al
   ar.provenance = req.provenance;
 
   auto r = arena_.allocate(ar);
+  if (!r.ok() && req.min_bytes != 0) {
+    // Elastic: the largest size that fits, never less than the lower bound.
+    std::uint64_t fits = 0;
+    for (const auto& f : arena_.snapshot_free()) {
+      const std::uint64_t start = detail::align_up(f.offset, req.alignment);
+      if (start < f.offset || start - f.offset >= f.size) continue;
+      fits = std::max(fits, (f.size - (start - f.offset)) & ~(req.alignment - 1));
+    }
+    if (fits >= req.min_bytes) {
+      ar.bytes = std::min(req.bytes, fits);
+      r = arena_.allocate(ar);
+    }
+  }
   if (!r.ok()) return r.error();
   if (req.requires_pin) {
     // The initial pin is a real pin in the authoritative layout, so unpin() can
@@ -117,7 +154,7 @@ Result<MemoryGovernor::AllocationHandle> MemoryGovernor::request_locked(const Al
   AllocationRecord rec;
   rec.id = id;
   rec.generation = gen;
-  rec.requested_bytes = req.bytes;
+  rec.requested_bytes = ar.bytes;
   rec.region_size = r->size;
   rec.offset = r->offset;
   rec.alignment = req.alignment;
@@ -154,17 +191,24 @@ Result<MemoryGovernor::AllocationHandle> MemoryGovernor::request_locked(const Al
 
 Result<AllocationRecord> MemoryGovernor::release(AllocationId id, AllocationGeneration gen) {
   std::lock_guard<std::mutex> lk(mutex_);
-  return release_locked(id, gen, WorkerBootId(), SourceBootId());
+  return release_locked(id, gen, nullptr);
 }
 
 Result<AllocationRecord> MemoryGovernor::release_for_worker(AllocationId id, AllocationGeneration gen,
                                                             WorkerBootId worker_boot, SourceBootId source_boot) {
   std::lock_guard<std::mutex> lk(mutex_);
-  return release_locked(id, gen, worker_boot, source_boot);
+  AllocationRecord authority;
+  authority.worker_boot = worker_boot;
+  authority.source_boot = source_boot;
+  return release_locked(id, gen, &authority);
+}
+
+void MemoryGovernor::trim_retired_locked() {
+  while (retired_.size() > kMaxRetired) retired_.erase(retired_.begin());
 }
 
 Result<AllocationRecord> MemoryGovernor::release_locked(AllocationId id, AllocationGeneration gen,
-                                                       WorkerBootId worker_boot, SourceBootId source_boot) {
+                                                       const AllocationRecord* authority) {
   auto it = records_.find(id);
   if (it == records_.end()) {
     auto rit = retired_.find(id);
@@ -180,8 +224,8 @@ Result<AllocationRecord> MemoryGovernor::release_locked(AllocationId id, Allocat
   }
   const AllocationRecord rec = it->second;
   if (rec.generation != gen) return Failure(RejectReason::STALE_GENERATION, "stale allocation generation on release");
-  if (worker_boot.is_set() && worker_boot != rec.worker_boot) return Failure(RejectReason::STALE_AUTHORITY, "stale worker boot authority");
-  if (source_boot.is_set() && source_boot != rec.source_boot) return Failure(RejectReason::STALE_AUTHORITY, "stale source boot authority");
+  if (authority && authority->worker_boot != rec.worker_boot) return Failure(RejectReason::STALE_AUTHORITY, "stale worker boot authority");
+  if (authority && authority->source_boot != rec.source_boot) return Failure(RejectReason::STALE_AUTHORITY, "stale source boot authority");
   if (rec.pin_count > 0) return Failure(RejectReason::FREE_OF_ACTIVE_OR_PINNED, "cannot release a pinned allocation");
   if (rec.residency == ResidencyState::ACTIVE) return Failure(RejectReason::FREE_OF_ACTIVE_OR_PINNED, "cannot release an active allocation");
 
@@ -192,6 +236,7 @@ Result<AllocationRecord> MemoryGovernor::release_locked(AllocationId id, Allocat
   rel.lifecycle = LifecycleState::RELEASED;
   rel.residency = ResidencyState::NONRESIDENT;
   retired_[id] = rel;
+  trim_retired_locked();
   records_.erase(it);
 
   domain_.current_committed = sub(domain_.current_committed, rel.region_size);
@@ -262,11 +307,7 @@ Result<AllocationRecord> MemoryGovernor::get(AllocationId id, AllocationGenerati
 std::uint64_t MemoryGovernor::reclaimable_bytes_locked() const {
   std::uint64_t total = 0;
   for (const auto& kv : records_) {
-    const auto& rec = kv.second;
-    const bool pinned = rec.pin_count > 0 || rec.movability == Movability::PINNED || rec.movability == Movability::NONMOVABLE;
-    const bool never = rec.reclaimability == Reclaimability::NEVER_RECLAIM || rec.reclaimability == Reclaimability::UNKNOWN;
-    const bool active = rec.residency == ResidencyState::ACTIVE;
-    if (!pinned && !never && !active) total += rec.region_size;
+    if (can_be_reclaimed(kv.second)) total += kv.second.region_size;
   }
   return total;
 }
@@ -301,7 +342,10 @@ MemorySummary MemoryGovernor::summary_locked() const {
   s.free_regions = arena_.free_region_count();
   s.live_allocations = arena_.live_region_count();
   s.external_fragmentation = arena_.external_fragmentation();
-  s.provenance = domain_.provenance;
+  // These numbers come from the layout; the evidence for the domain does not
+  // turn them into measurements.
+  s.provenance = domain_.provenance == Provenance::MEASURED || domain_.provenance == Provenance::REPORTED ? Provenance::DERIVED
+                                                                                                          : domain_.provenance;
   s.pressure = pressure_locked();
   s.domain_generation = domain_.domain_generation;
   return s;
@@ -331,12 +375,7 @@ std::vector<AllocationId> MemoryGovernor::reclaim_candidates(std::size_t max) co
   std::vector<Cand> c;
   for (const auto& kv : records_) {
     const auto& rec = kv.second;
-    const bool pinned = rec.pin_count > 0 || rec.movability == Movability::PINNED || rec.movability == Movability::NONMOVABLE;
-    const bool never = rec.reclaimability == Reclaimability::NEVER_RECLAIM || rec.reclaimability == Reclaimability::UNKNOWN;
-    const bool active = rec.residency == ResidencyState::ACTIVE;
-    const bool needs_back = reclaimability_requires_backing(rec.reclaimability);
-    if (pinned || never || active) continue;
-    if (needs_back && !rec.recoverable && rec.backing_ref.empty()) continue;
+    if (!can_be_reclaimed(rec)) continue;
     c.push_back({rec.id, reclaimability_priority(rec.reclaimability), rec.region_size});
   }
   std::stable_sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) {
@@ -357,9 +396,12 @@ MemoryGovernor::CompactionPlan MemoryGovernor::plan_compaction() const {
   plan.largest_free_before = arena_.largest_free_region();
   plan.largest_free_after = plan.largest_free_before;
 
+  std::vector<RegionInfo> by_size = free;
+  std::stable_sort(by_size.begin(), by_size.end(), [](const RegionInfo& a, const RegionInfo& b) { return a.size > b.size; });
+
   // For each movable, non-pinned, non-active allocation, find a target free
-  // region (not its immediate left/right neighbor) and estimate best gain.
-  double best_gain = -1.0;
+  // region (not its immediate left/right neighbor) and compute the largest free
+  // region the move leaves.  A move that does not enlarge it is not proposed.
   for (const auto& m : live) {
     if (!m.live) continue;
     if (m.movability != Movability::MOVABLE || m.pin_count > 0) continue;
@@ -384,7 +426,13 @@ MemoryGovernor::CompactionPlan MemoryGovernor::plan_compaction() const {
       // Compute the true post-move largest free region:
       //   - the target T is split into a front pad and a tail
       //   - the moved allocation's old span merges with its left/right frees
-      std::uint64_t after = plan.largest_free_before;
+      //   - every other free region stays as it is
+      std::uint64_t after = 0;
+      for (const auto& o : by_size) {
+        if (o.offset == f.offset || o.offset + o.size == m.offset || o.offset == m.offset + m.size) continue;
+        after = o.size;
+        break;
+      }
       std::uint64_t front_pad_free = front;
       std::uint64_t tail_free = f.size - front - m.size;
       std::uint64_t consolidated = lft + m.size + rgt;
@@ -392,9 +440,7 @@ MemoryGovernor::CompactionPlan MemoryGovernor::plan_compaction() const {
       if (front_pad_free > 0) after = std::max(after, front_pad_free);
       if (tail_free > 0) after = std::max(after, tail_free);
 
-      const double gain = static_cast<double>(after) - static_cast<double>(plan.largest_free_before);
-      if (gain > best_gain) {
-        best_gain = gain;
+      if (after > plan.largest_free_after) {
         plan.steps.clear();
         plan.steps.push_back({m.alloc_id, m.alloc_generation, m.offset, m.size,
                               nf, m.size, Movability::MOVABLE});
@@ -404,7 +450,7 @@ MemoryGovernor::CompactionPlan MemoryGovernor::plan_compaction() const {
     }
   }
   if (plan.steps.empty()) {
-    plan.rationale = "no safe compaction found (all movable allocations are pinned, active, or lack a free target)";
+    plan.rationale = "no move of a movable allocation enlarges the largest free region";
   } else {
     plan.rationale = "deterministic single-move compaction: " + std::to_string(plan.bytes_moved) + " bytes moved";
   }
@@ -478,10 +524,27 @@ std::string MemoryGovernor::explain() const {
   return os.str();
 }
 
+MemoryDomain MemoryGovernor::domain_locked() const {
+  MemoryDomain d = domain_;
+  d.allocator_visible_capacity = arena_.capacity();
+  d.current_physically_allocated = initialized_ ? domain_.managed_capacity : 0;
+  d.current_reclaimable = reclaimable_bytes_locked();
+  d.external_fragmentation = arena_.external_fragmentation();
+  return d;
+}
+MemoryDomain MemoryGovernor::domain() const { std::lock_guard<std::mutex> lk(mutex_); return domain_locked(); }
+bool MemoryGovernor::initialized() const { std::lock_guard<std::mutex> lk(mutex_); return initialized_; }
+void* MemoryGovernor::arena_base() const { std::lock_guard<std::mutex> lk(mutex_); return arena_base_; }
+std::size_t MemoryGovernor::record_count() const { std::lock_guard<std::mutex> lk(mutex_); return records_.size(); }
+
 persist::PersistSnapshot MemoryGovernor::snapshot() const {
   std::lock_guard<std::mutex> lk(mutex_);
+  return snapshot_locked();
+}
+
+persist::PersistSnapshot MemoryGovernor::snapshot_locked() const {
   persist::PersistSnapshot s;
-  s.domain = domain_;
+  s.domain = domain_locked();
   s.records.reserve(records_.size());
   for (const auto& kv : records_) s.records.push_back(kv.second);
   s.retired.reserve(retired_.size());
@@ -492,7 +555,12 @@ persist::PersistSnapshot MemoryGovernor::snapshot() const {
 }
 
 Result<void> MemoryGovernor::restore(const persist::PersistSnapshot& s) {
+  const Failure invalid = persist::validate(s);
+  if (!invalid.ok()) return invalid;
   std::lock_guard<std::mutex> lk(mutex_);
+  if (s.domain.domain_id != domain_.domain_id || s.domain.device_id != domain_.device_id) {
+    return Failure(RejectReason::CROSS_DEVICE, "snapshot belongs to another domain or device");
+  }
   // Conservative recovery: old process-owned physical allocations are NOT
   // silently current.  Mark every surviving record STALE / REVALIDATION_REQUIRED.
   // The arena this governor holds belongs to the state being replaced.  Give
@@ -500,12 +568,24 @@ Result<void> MemoryGovernor::restore(const persist::PersistSnapshot& s) {
   // longer marked initialized would never be freed.
   if (backend_ && arena_base_) backend_->free_arena(arena_base_);
   arena_base_ = nullptr;
-  domain_ = s.domain;
+  // Capacity, headroom and watermarks are this governor's current evidence; the
+  // stored ones are old.  A governor without any takes the stored ones.
+  if (domain_.managed_capacity == 0) {
+    const GpuMemoryDomainGeneration own = domain_.domain_generation;
+    const DeviceGeneration own_device = domain_.device_generation;
+    domain_ = s.domain;
+    domain_.domain_generation = std::max(own, s.domain.domain_generation);
+    domain_.device_generation = std::max(own_device, s.domain.device_generation);
+  }
+  // The recovered domain is a new generation, never an earlier one.
+  domain_.domain_generation = std::max(domain_.domain_generation, s.domain.domain_generation).next();
+  domain_.device_generation = std::max(domain_.device_generation, s.domain.device_generation);
+  std::uint64_t highest_id = std::max(next_alloc_id_, s.next_alloc_id) - 1;
+  // What this governor itself held is replaced as well: its handles are stale.
+  for (const auto& kv : records_) highest_id = std::max(highest_id, kv.first.value());
   records_.clear();
   retired_.clear();
-  next_alloc_id_ = s.next_alloc_id;
-  history_count_ = s.history_count;
-  std::uint64_t highest_id = 0;
+  history_count_ = std::max(history_count_, s.history_count);
   for (const auto& rec : s.records) {
     AllocationRecord r = rec;
     r.lifecycle = LifecycleState::REVALIDATION_REQUIRED;
@@ -518,8 +598,10 @@ Result<void> MemoryGovernor::restore(const persist::PersistSnapshot& s) {
     highest_id = std::max(highest_id, rec.id.value());
   }
   // An allocation id is never issued twice: a handle from before the restart
-  // must not match an allocation made after it.
-  if (next_alloc_id_ <= highest_id) next_alloc_id_ = highest_id + 1;
+  // must not match an allocation made after it, not even one that was issued
+  // after the snapshot was taken.
+  next_alloc_id_ = highest_id + kLostIds;
+  trim_retired_locked();
   // Rebuild arena empty (fresh process owns no old physical allocations).
   arena_ = RegionAllocator(domain_.managed_capacity);
   domain_.current_committed = 0;
@@ -533,6 +615,7 @@ Result<void> MemoryGovernor::restore(const persist::PersistSnapshot& s) {
 }
 
 Result<void> MemoryGovernor::save(const std::string& path) const {
+  std::lock_guard<std::mutex> one(save_mutex_);
   return persist::write_file(path, snapshot());
 }
 

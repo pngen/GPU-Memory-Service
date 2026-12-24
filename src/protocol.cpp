@@ -31,7 +31,8 @@ bool take_u32(const std::vector<std::uint8_t>& b, std::size_t& p, std::uint32_t&
 bool take_u64(const std::vector<std::uint8_t>& b, std::size_t& p, std::uint64_t& v) { if (p + 8 > b.size()) return false; v = 0; for (int i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(b[p++]) << (8 * i); return true; }
 bool take_i32(const std::vector<std::uint8_t>& b, std::size_t& p, std::int32_t& v) { std::uint32_t t = 0; if (!take_u32(b, p, t)) return false; v = static_cast<std::int32_t>(t); return true; }
 bool take_str(const std::vector<std::uint8_t>& b, std::size_t& p, std::string& v) {
-  std::uint32_t n = 0; if (!take_u32(b, p, n)) return false;
+  std::uint32_t n = 0;
+  if (!take_u32(b, p, n)) return false;
   if (n > kMaxFrame) return false;
   if (p + n > b.size()) return false;
   // Use data()+p (not &b[p]) so an empty payload tail (n==0, p==size()) does not
@@ -42,6 +43,7 @@ bool take_str(const std::vector<std::uint8_t>& b, std::size_t& p, std::string& v
 
 std::vector<std::uint8_t> encode(Msg type, const std::vector<std::uint8_t>& payload) {
   std::vector<std::uint8_t> b;
+  if (payload.size() > kMaxFrame) return b;  // no receiver accepts it
   append_u32(b, kMagic);
   append_u32(b, kVersion);
   append_u8(b, static_cast<std::uint8_t>(type));
@@ -55,17 +57,23 @@ bool decode(const std::vector<std::uint8_t>& buf, std::size_t& consumed, Frame& 
   consumed = 0;
   if (buf.size() < 4 + 4 + 1 + 4 + 4) return false;
   std::size_t p = 0;
-  std::uint32_t magic = 0; if (!take_u32(buf, p, magic)) return false;
+  std::uint32_t magic = 0;
+  if (!take_u32(buf, p, magic)) return false;
   if (magic != kMagic) return false;
-  std::uint32_t ver = 0; if (!take_u32(buf, p, ver)) return false;
+  std::uint32_t ver = 0;
+  if (!take_u32(buf, p, ver)) return false;
   if (ver != kVersion) return false;
-  std::uint8_t t = 0; if (!take_u8(buf, p, t)) return false;
-  std::uint32_t len = 0; if (!take_u32(buf, p, len)) return false;
+  std::uint8_t t = 0;
+  if (!take_u8(buf, p, t)) return false;
+  if (t < static_cast<std::uint8_t>(Msg::HELLO) || t > static_cast<std::uint8_t>(Msg::SHUTDOWN)) return false;
+  std::uint32_t len = 0;
+  if (!take_u32(buf, p, len)) return false;
   if (len > kMaxFrame) return false;
   if (p + len + 4 > buf.size()) return false;
   const std::size_t payload_start = p;   // 13
   p += len;                              // now at the crc field
-  std::uint32_t crcval = 0; if (!take_u32(buf, p, crcval)) return false;
+  std::uint32_t crcval = 0;
+  if (!take_u32(buf, p, crcval)) return false;
   const std::uint32_t expect_crc = crc32(buf.data() + 4, (payload_start + len) - 4);
   if (crcval != expect_crc) return false;
   out.type = static_cast<Msg>(t);

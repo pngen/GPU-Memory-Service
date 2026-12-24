@@ -1,146 +1,74 @@
-#include "src/net.hpp"
-#include <windows.h>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <string>
-#include <vector>
+// Real worker processes with real CUDA allocations: death, replacement and
+// release under a coordinator.  The test waits for answers and for what the
+// processes say, never for a time.
+#include "child_process.hpp"
+#include "coordinator_client.hpp"
 
-using namespace gpu_memory_service;
-using namespace gpu_memory_service::mp;
-using namespace gpu_memory_service::net;
+#include <cstdio>
+#include <exception>
+#include <string>
+
+using gms_test::Child;
+using gms_test::Controller;
 
 static int failures = 0;
 static void check(bool c, const char* m) { if (!c) { std::printf("FAIL: %s\n", m); ++failures; } }
 
-/* Real spawn that returns the process handle and keeps it running. */
-static HANDLE spawn_real(const std::string& cmdline) {
-  STARTUPINFOA si{}; si.cb = sizeof(si);
-  PROCESS_INFORMATION pi{};
-  std::vector<char> buf(cmdline.begin(), cmdline.end()); buf.push_back('\0');
-  if (!CreateProcessA(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return nullptr;
-  CloseHandle(pi.hThread);
-  return pi.hProcess;
+static void run(const std::string& coord_exe, const std::string& worker_exe) {
+  constexpr std::uint64_t MiB = 1u << 20;
+  Child coord, a, b, c, d;
+  const int port = coord.start_coordinator(coord_exe);
+  check(port != 0, "coordinator serves");
+  if (port == 0) return;
+  const auto start = [&](Child& w, const std::string& name) {
+    return w.start(worker_exe, "127.0.0.1 " + std::to_string(port) + " " + name) && coord.wait_line("WORKER_REGISTERED name=" + name + " ");
+  };
+  Controller ctl(port);
+  check(ctl.allocate(1, 1, MiB) == -2, "no worker yet");
+
+  check(start(a, "A"), "worker A registered");
+  check(ctl.allocate(1, 1, MiB) == 0, "allocate1 under worker A");
+  check(ctl.committed() == MiB, "committed reflects worker A allocation");
+
+  // Kill worker A as a real OS process; the coordinator fences it by itself.
+  a.kill();
+  check(coord.wait_line("WORKER_DEAD "), "the coordinator notices the death");
+  check(ctl.current() == 0 && ctl.committed() == 0, "worker-death fenced all allocations");
+  check(ctl.allocate(2, 1, MiB) == -10, "allocate after worker death rejects (fenced)");
+  check(ctl.release(1, 1) == -10, "release after worker death reports worker dead");
+
+  // Worker B starts with a fresh boot and republishes.
+  check(start(b, "B"), "worker B registered");
+  check(ctl.allocate(3, 1, MiB) == 0, "allocate3 succeeds under worker B");
+  check(ctl.release(1, 1) == -10, "the allocation of worker A stays lost");
+  check(ctl.release(3, 1) == 0, "release under worker B succeeds");
+  check(ctl.current() == 0 && ctl.committed() == 0, "released allocation is no longer committed");
+  check(ctl.release(3, 1) != 0, "a second release rejects");
+  check(ctl.allocate(3, 1, MiB) != 0, "a released generation is not allocated again");
+  check(ctl.allocate(3, 2, MiB) == 0 && ctl.release(3, 1) != 0 && ctl.release(3, 2) == 0, "an old handle does not release the next generation");
+
+  check(ctl.allocate(4, 1, MiB) == 0, "allocate4 under worker B");
+  check(ctl.allocate(4, 1, MiB) != 0, "duplicate allocation id rejected");
+  check(ctl.current() == 1 && ctl.committed() == MiB, "duplicate did not change the accounting");
+  check(ctl.allocate(5, 1, std::uint64_t{1} << 50) != 0 && ctl.current() == 1, "a physical out-of-memory is no allocation");
+
+  // A registering worker replaces the current one; the replaced worker's
+  // allocations are stale and no longer counted.
+  check(start(c, "C"), "worker C registered");
+  check(ctl.current() == 0, "a replaced worker's allocations are fenced");
+  check(b.wait() == 0, "the replaced worker ends");
+  check(ctl.allocate(6, 1, MiB) == 0, "allocate6 under worker C");
+  check(start(d, "D"), "worker D registered");
+  check(ctl.current() == 0 && c.wait() == 0, "worker C is replaced and ends");
+
+  ctl.send(gpu_memory_service::mp::Msg::SHUTDOWN, {});
+  check(coord.wait() == 0, "the coordinator ends by itself");
+  check(d.wait() == 0, "the worker ends with its coordinator");
 }
 
 int main(int argc, char** argv) {
-  if (argc < 4) { std::printf("usage: test_worker_death <coordinator_exe> <worker_exe> <port>\n"); return 2; }
-  const std::string coord_exe = argv[1];
-  const std::string worker_exe = argv[2];
-  const int port = std::atoi(argv[3]);
-  init();
-
-  const HANDLE coord = spawn_real("\"" + coord_exe + "\" " + std::to_string(port));
-  check(coord != nullptr, "coordinator spawned");
-  Sleep(1500);
-
-  const HANDLE workerA = spawn_real("\"" + worker_exe + "\" 127.0.0.1 " + std::to_string(port) + " A");
-  check(workerA != nullptr, "worker A spawned");
-  Sleep(1500);
-
-  SOCKET ctl = connect_loopback(port, nullptr);
-  check(ctl != INVALID_SOCKET, "controller connected");
-  send_frame(ctl, Msg::HELLO, pack_u8(1));  // CONTROLLER
-  { auto qh = [&](std::uint64_t& c, std::uint64_t& n) {
-      send_frame(ctl, Msg::QUERY, pack_u8(0));
-      Frame r; if (!recv_frame(ctl, r) || r.type != Msg::QUERY_RESULT) return false;
-      std::size_t pp=0; take_u64(r.payload,pp,c); take_u64(r.payload,pp,n); return true;
-    };
-    std::uint64_t c=0,n=0; check(qh(c,n), "controller handshake QUERY");
-  }
-
-  auto allocate = [&](std::uint64_t id, std::uint64_t gen, std::uint64_t bytes, int& status) {
-    std::vector<std::uint8_t> p; append_u64(p, id); append_u64(p, gen); append_u64(p, bytes);
-    send_frame(ctl, Msg::ALLOCATE, p);
-    Frame r; const bool got = recv_frame(ctl, r);
-    if (!got) { status = -999; return false; }
-    if (r.type != Msg::ALLOCATE_RESULT) { std::printf("CTL ALLOC wrong type=%d\n", (int)r.type); std::fflush(stdout); status = -999; return false; }
-    std::size_t pp=0; std::uint64_t a=0,b=0; std::uint32_t st=0; std::string e; take_u64(r.payload,pp,a); take_u64(r.payload,pp,b); take_u32(r.payload,pp,st); take_str(r.payload,pp,e);
-    status = static_cast<int>(st); return true;
-  };
-  auto release = [&](std::uint64_t id, std::uint64_t gen, int& status) {
-    std::vector<std::uint8_t> p; append_u64(p, id); append_u64(p, gen); append_u64(p, 0);
-    send_frame(ctl, Msg::RELEASE, p);
-    Frame r; if (!recv_frame(ctl, r) || r.type != Msg::RELEASE_RESULT) { status = -999; return false; }
-    std::size_t pp=0; std::uint64_t a=0,b=0; std::uint32_t st=0; std::string e; take_u64(r.payload,pp,a); take_u64(r.payload,pp,b); take_u32(r.payload,pp,st); take_str(r.payload,pp,e);
-    status = static_cast<int>(st); return true;
-  };
-  auto query = [&](std::uint64_t& committed, std::uint64_t& current) {
-    send_frame(ctl, Msg::QUERY, pack_u8(0));
-    Frame r; if (!recv_frame(ctl, r) || r.type != Msg::QUERY_RESULT) { return false; }
-    std::size_t pp=0; take_u64(r.payload,pp,committed); take_u64(r.payload,pp,current); return true;
-  };
-
-  int st = 0;
-  check(allocate(1, 1, 1u << 20, st), "allocate1 frame"); check(st == 0, "allocate1 under worker A");
-  std::uint64_t committed=0, current=0;
-  query(committed, current);
-  check(committed >= (1u << 20), "committed reflects worker A allocation");
-
-  // Kill worker A as a real OS process; coordinator must fence.
-  check(TerminateProcess(workerA, 0) != 0, "terminate worker A");
-  Sleep(300);
-
-  check(allocate(2, 1, 1u << 20, st), "allocate2 frame after death");
-  check(st == -10, "allocate after worker death rejects (fenced)");
-  query(committed, current);
-  check(current == 0, "worker-death fenced all allocations");
-
-  // Worker A' restarts with a fresh boot and republishes.
-  const HANDLE workerB = spawn_real("\"" + worker_exe + "\" 127.0.0.1 " + std::to_string(port) + " B");
-  check(workerB != nullptr, "worker B spawned");
-  Sleep(800);
-
-  check(allocate(3, 1, 1u << 20, st), "allocate3 frame"); check(st == 0, "allocate3 succeeds under worker B");
-  check(release(3, 1, st) && st == 0, "release under worker B succeeds");
-
-  // Regression: a completed release ends the allocation; it is no longer counted.
-  check(query(committed, current) && current == 0 && committed == 0, "released allocation is no longer committed");
-
-  // Regression: an id that names a current allocation cannot be allocated again.
-  check(allocate(4, 1, 1u << 20, st), "allocate4 frame"); check(st == 0, "allocate4 under worker B");
-  check(allocate(4, 1, 1u << 20, st), "duplicate allocate4 frame"); check(st != 0, "duplicate allocation id rejected");
-  check(query(committed, current) && current == 1 && committed == (1u << 20), "duplicate did not change the accounting");
-
-  // Regression: worker B dies and the next request is a RELEASE; that path fences too.
-  check(TerminateProcess(workerB, 0) != 0, "terminate worker B");
-  WaitForSingleObject(workerB, INFINITE);
-  check(release(4, 1, st), "release frame after worker B death"); check(st == -10, "release after worker death reports worker dead");
-  check(query(committed, current) && current == 0, "worker death on the release path fences its allocations");
-
-  // Regression: a registering worker replaces the current one; the replaced
-  // worker's allocations are stale and no longer counted.  Waiting is done by
-  // polling requests that have no side effect until the worker is registered.
-  const HANDLE workerC = spawn_real("\"" + worker_exe + "\" 127.0.0.1 " + std::to_string(port) + " C");
-  check(workerC != nullptr, "worker C spawned");
-  st = -2;
-  for (int i = 0; i < 300 && st == -2; ++i) {
-    if (!allocate(5, 1, 1u << 20, st)) break;
-    if (st == -2) Sleep(100);   // "no worker" yet
-  }
-  check(st == 0, "allocate5 under worker C");
-  const HANDLE workerD = spawn_real("\"" + worker_exe + "\" 127.0.0.1 " + std::to_string(port) + " D");
-  check(workerD != nullptr, "worker D spawned");
-  current = 1;
-  for (int i = 0; i < 300 && current != 0; ++i) {
-    if (!query(committed, current)) break;
-    if (current != 0) Sleep(100);   // D not registered yet
-  }
-  check(current == 0, "a replaced worker's allocations are fenced");
-
-  send_frame(ctl, Msg::SHUTDOWN, pack_u8(0));
-  Sleep(300);
-
-  // Every spawned process is gone before the test returns: a process that is
-  // still terminating would keep the fixed port and its device memory.
-  if (workerB) TerminateProcess(workerB, 0);
-  if (workerC) { TerminateProcess(workerC, 0); WaitForSingleObject(workerC, INFINITE); CloseHandle(workerC); }
-  if (workerD) { TerminateProcess(workerD, 0); WaitForSingleObject(workerD, INFINITE); CloseHandle(workerD); }
-  if (coord) { TerminateProcess(coord, 0); WaitForSingleObject(coord, INFINITE); CloseHandle(coord); }
-  if (workerA) { WaitForSingleObject(workerA, INFINITE); CloseHandle(workerA); }
-  if (workerB) { WaitForSingleObject(workerB, INFINITE); CloseHandle(workerB); }
-  shutdown_sock(ctl);
-
+  if (argc != 3) { std::printf("usage: test_worker_death <coordinator_exe> <worker_exe>\n"); return 2; }
+  try { run(argv[1], argv[2]); } catch (const std::exception& e) { check(false, e.what()); }
   if (failures == 0) { std::printf("worker_death test: PASS\n"); return 0; }
   std::printf("worker_death test: %d FAILURES\n", failures);
   return 1;
